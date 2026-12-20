@@ -30,9 +30,28 @@ class Action:
     risk: str = "low"
     pid: int | None = None
     create_time: float | None = None   # guards against PID reuse
+    steps: list = field(default_factory=list)  # [(argv, stdin_text|None)]; empty = just `cmd`
+    undo: str = ""        # how to reverse it, shown before the human decides
 
 
 PENDING: list[Action] = []
+
+ZRAM_CONF_PATH = "/etc/systemd/zram-generator.conf"
+ZRAM_CONF = """# written by vibeOS
+[zram0]
+zram-size = ram / 2
+compression-algorithm = zstd
+swap-priority = 100
+"""
+ZRAM_UNDO = ("sudo swapoff /dev/zram0 && sudo rm /etc/systemd/zram-generator.conf "
+             "&& sudo systemctl daemon-reload")
+
+
+def _zram_active() -> bool:
+    try:
+        return any(l.startswith("/dev/zram") for l in open("/proc/swaps"))
+    except OSError:
+        return False
 
 
 # ---------- proposals (safe: they only build a plan) ----------
@@ -70,6 +89,26 @@ def propose_install_package(package: str) -> dict:
             "note": "Not done yet. A human must approve."}
 
 
+def propose_enable_zram() -> dict:
+    if _zram_active():
+        return {"status": "nothing_to_do", "reason": "zram swap is already active"}
+    if os.path.exists(ZRAM_CONF_PATH):
+        return {"status": "refused", "reason": f"{ZRAM_CONF_PATH} already exists; not overwriting it"}
+    steps = [
+        (["sudo", "apt-get", "install", "-y", "systemd-zram-generator"], None),
+        (["sudo", "tee", ZRAM_CONF_PATH], ZRAM_CONF),
+        (["sudo", "systemctl", "daemon-reload"], None),
+        (["sudo", "systemctl", "start", "systemd-zram-setup@zram0.service"], None),
+    ]
+    act = Action("enable_zram",
+                 "Enable zram swap: compressed swap in RAM (size = half of RAM, zstd, "
+                 "priority above the swap file, which stays as fallback)",
+                 steps[0][0], "high", steps=steps, undo=ZRAM_UNDO)
+    PENDING.append(act)
+    return {"status": "needs_confirmation", "plan": act.summary, "undo": act.undo,
+            "note": "Not done yet. A human must approve."}
+
+
 # ---------- execution (only reached after a human says yes) ----------
 def _execute(a: Action) -> dict:
     if a.kind == "free_port":
@@ -87,8 +126,13 @@ def _execute(a: Action) -> dict:
         except psutil.Error as e:
             return {"ok": False, "detail": str(e)}
         return {"ok": True, "detail": f"pid {a.pid} stopped"}
-    r = subprocess.run(a.cmd, capture_output=True, text=True, timeout=600)
-    return {"ok": r.returncode == 0, "detail": (r.stdout + r.stderr)[-500:]}
+    for argv, stdin in (a.steps or [(a.cmd, None)]):
+        r = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=600)
+        if r.returncode != 0:      # stop at the first failing step
+            return {"ok": False, "detail": f"{' '.join(argv)} failed: {(r.stdout + r.stderr)[-400:]}"}
+    if a.kind == "enable_zram" and not _zram_active():
+        return {"ok": False, "detail": "steps ran but zram swap is not active; check `swapon --show`"}
+    return {"ok": True, "detail": "done" if a.steps else (r.stdout + r.stderr)[-500:]}
 
 
 def run_pending(ask=input, out=print) -> list[dict]:
@@ -96,7 +140,14 @@ def run_pending(ask=input, out=print) -> list[dict]:
     results = []
     while PENDING:
         a = PENDING.pop(0)
-        out(f"\n[CONFIRM] {a.summary}\n          risk: {a.risk}\n          command: {' '.join(a.cmd)}")
+        cmds = [" ".join(argv) + (" <<< (file content)" if stdin else "") for argv, stdin in (a.steps or [(a.cmd, None)])]
+        out(f"\n[CONFIRM] {a.summary}\n          risk: {a.risk}")
+        out("          commands:\n            " + "\n            ".join(cmds))
+        for argv, stdin in a.steps:
+            if stdin:
+                out(f"          file {argv[-1]}:\n" + "\n".join("            | " + l for l in stdin.splitlines()))
+        if a.undo:
+            out(f"          undo: {a.undo}")
         approved = ask("          run it? [y/N] ").strip().lower() == "y"
         res = _execute(a) if approved else {"ok": False, "detail": "user declined"}
         audit.log(a.summary, a.cmd, approved, res)
@@ -106,7 +157,8 @@ def run_pending(ask=input, out=print) -> list[dict]:
 
 
 ACTION_TOOLS = {"propose_free_port": propose_free_port,
-                "propose_install_package": propose_install_package}
+                "propose_install_package": propose_install_package,
+                "propose_enable_zram": propose_enable_zram}
 
 ACTION_SCHEMAS = [
     {"type": "function", "function": {
@@ -121,4 +173,8 @@ ACTION_SCHEMAS = [
         "parameters": {"type": "object",
                        "properties": {"package": {"type": "string", "description": "apt package name"}},
                        "required": ["package"]}}},
+    {"type": "function", "function": {
+        "name": "propose_enable_zram",
+        "description": "Propose enabling zram (compressed swap in RAM) so the machine runs out of memory less. Does NOT run it; the user must confirm.",
+        "parameters": {"type": "object", "properties": {}}}},
 ]

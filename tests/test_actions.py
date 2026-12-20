@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 # make `import vibeos` work when run from anywhere
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -97,6 +98,59 @@ class T(unittest.TestCase):
             p.wait(timeout=5)
         finally:
             p.kill()
+
+    # ---- zram (subprocess + /proc/swaps mocked: never touches the real system) ----
+    def test_zram_refused_if_active_or_config_exists(self):
+        with mock.patch.object(actions, "_zram_active", return_value=True):
+            self.assertEqual(actions.propose_enable_zram()["status"], "nothing_to_do")
+        with mock.patch.object(actions, "_zram_active", return_value=False), \
+             mock.patch("os.path.exists", return_value=True):
+            self.assertEqual(actions.propose_enable_zram()["status"], "refused")
+        self.assertEqual(actions.PENDING, [])
+
+    def _propose_zram(self):
+        with mock.patch.object(actions, "_zram_active", return_value=False), \
+             mock.patch("os.path.exists", return_value=False):
+            self.assertEqual(actions.propose_enable_zram()["status"], "needs_confirmation")
+
+    def test_zram_decline_runs_nothing(self):
+        self._propose_zram()
+        with mock.patch("subprocess.run") as run:
+            res = actions.run_pending(ask=lambda _: "n", out=lambda *_: None)
+        run.assert_not_called()
+        self.assertFalse(res[0]["ok"])
+
+    def test_zram_approve_runs_steps_in_order_and_shows_undo(self):
+        self._propose_zram()
+        seen, shown = [], []
+        ok = mock.Mock(returncode=0, stdout="", stderr="")
+        def fake(argv, **kw):
+            seen.append((argv, kw.get("input"))); return ok
+        with mock.patch("subprocess.run", side_effect=fake), \
+             mock.patch.object(actions, "_zram_active", return_value=True):
+            res = actions.run_pending(ask=lambda _: "y", out=shown.append)
+        self.assertTrue(res[0]["ok"])
+        self.assertEqual([a[0][1] for a in seen if a[0][1] != "tee"][:1], ["apt-get"])
+        self.assertTrue(all(a[0][0] == "sudo" for a in seen))
+        self.assertEqual(seen[1][0], ["sudo", "tee", actions.ZRAM_CONF_PATH])
+        self.assertEqual(seen[1][1], actions.ZRAM_CONF)
+        self.assertTrue(any("undo:" in x for x in shown))
+
+    def test_zram_stops_at_first_failing_step(self):
+        self._propose_zram()
+        bad = mock.Mock(returncode=1, stdout="", stderr="no network")
+        with mock.patch("subprocess.run", return_value=bad) as run:
+            res = actions.run_pending(ask=lambda _: "y", out=lambda *_: None)
+        self.assertEqual(run.call_count, 1)
+        self.assertFalse(res[0]["ok"])
+
+    def test_zram_not_active_after_steps_is_reported(self):
+        self._propose_zram()
+        ok = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch("subprocess.run", return_value=ok), \
+             mock.patch.object(actions, "_zram_active", return_value=False):
+            res = actions.run_pending(ask=lambda _: "y", out=lambda *_: None)
+        self.assertFalse(res[0]["ok"])
 
 
 if __name__ == "__main__":

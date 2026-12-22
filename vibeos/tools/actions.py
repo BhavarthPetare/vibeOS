@@ -7,11 +7,13 @@ can't smuggle extra commands through an argument. Every decision is logged.
 import os
 import re
 import subprocess
+import threading
 from dataclasses import dataclass, field
 
 import psutil
 
-from .. import audit
+from .. import audit, cloud
+from ..redact import redact
 
 # Never kill these, even if the user (or model) asks.
 PROTECTED_PROCS = {
@@ -32,9 +34,50 @@ class Action:
     create_time: float | None = None   # guards against PID reuse
     steps: list = field(default_factory=list)  # [(argv, stdin_text|None)]; empty = just `cmd`
     undo: str = ""        # how to reverse it, shown before the human decides
+    id: int = 0           # set by _queue(); the daemon confirms/declines by id
+    payload: str = ""     # cloud_query only: the exact (redacted) text that would leave the machine
+    model: str = ""       # cloud_query only: target cloud model id
 
 
 PENDING: list[Action] = []
+_lock = threading.Lock()  # the daemon serves requests from several threads
+_next_id = 1
+
+
+def _queue(act: Action) -> dict:
+    """Add a plan to PENDING (nothing runs) and build the reply the model sees."""
+    global _next_id
+    with _lock:
+        act.id, _next_id = _next_id, _next_id + 1
+        PENDING.append(act)
+    reply = {"status": "needs_confirmation", "id": act.id, "plan": act.summary,
+             "note": "Not done yet. A human must approve."}
+    if act.undo:
+        reply["undo"] = act.undo
+    return reply
+
+
+def take(action_id: int) -> "Action | None":
+    """Remove one pending action by id. Returns None if it is not (or no longer) pending,
+    so the same id can never be confirmed twice."""
+    with _lock:
+        for i, a in enumerate(PENDING):
+            if a.id == action_id:
+                return PENDING.pop(i)
+    return None
+
+
+def needs_sudo(a: Action) -> bool:
+    return any(argv[:1] == ["sudo"] for argv, _ in (a.steps or [(a.cmd, None)]))
+
+
+def describe(a: Action) -> dict:
+    """Everything a human needs to decide: plan, risk, exact commands, file contents, undo."""
+    steps = a.steps or [(a.cmd, None)]
+    return {"id": a.id, "summary": a.summary, "risk": a.risk,
+            "commands": [" ".join(argv) + (" <<< (file content)" if stdin else "") for argv, stdin in steps],
+            "files": {argv[-1]: stdin for argv, stdin in steps if stdin},
+            "undo": a.undo, "needs_sudo": needs_sudo(a), "payload": a.payload}
 
 ZRAM_CONF_PATH = "/etc/systemd/zram-generator.conf"
 ZRAM_CONF = """# written by vibeOS
@@ -72,21 +115,15 @@ def propose_free_port(port: int) -> dict:
         return {"status": "refused", "reason": f"{name} (pid {pid}) is protected"}
     if user != psutil.Process().username():
         return {"status": "refused", "reason": f"{name} belongs to {user}, not you"}
-    act = Action("free_port", f"Stop {name} (pid {pid}) listening on port {port}",
-                 ["kill", "-TERM", str(pid)], "medium", pid, started)
-    PENDING.append(act)
-    return {"status": "needs_confirmation", "plan": act.summary,
-            "note": "Not done yet. A human must approve."}
+    return _queue(Action("free_port", f"Stop {name} (pid {pid}) listening on port {port}",
+                         ["kill", "-TERM", str(pid)], "medium", pid, started))
 
 
 def propose_install_package(package: str) -> dict:
     if not isinstance(package, str) or not PKG_RE.match(package):
         return {"status": "refused", "reason": "invalid package name"}
-    act = Action("install_package", f"Install apt package '{package}' (needs sudo)",
-                 ["sudo", "apt-get", "install", "-y", package], "high")
-    PENDING.append(act)
-    return {"status": "needs_confirmation", "plan": act.summary,
-            "note": "Not done yet. A human must approve."}
+    return _queue(Action("install_package", f"Install apt package '{package}' (needs sudo)",
+                         ["sudo", "apt-get", "install", "-y", package], "high"))
 
 
 def propose_enable_zram() -> dict:
@@ -100,17 +137,44 @@ def propose_enable_zram() -> dict:
         (["sudo", "systemctl", "daemon-reload"], None),
         (["sudo", "systemctl", "start", "systemd-zram-setup@zram0.service"], None),
     ]
-    act = Action("enable_zram",
-                 "Enable zram swap: compressed swap in RAM (size = half of RAM, zstd, "
-                 "priority above the swap file, which stays as fallback)",
-                 steps[0][0], "high", steps=steps, undo=ZRAM_UNDO)
-    PENDING.append(act)
-    return {"status": "needs_confirmation", "plan": act.summary, "undo": act.undo,
-            "note": "Not done yet. A human must approve."}
+    return _queue(Action("enable_zram",
+                         "Enable zram swap: compressed swap in RAM (size = half of RAM, zstd, "
+                         "priority above the swap file, which stays as fallback)",
+                         steps[0][0], "high", steps=steps, undo=ZRAM_UNDO))
+
+
+def escalate_to_cloud(question: str, summary: str = "") -> dict:
+    """Queue a cloud question. Only the model-written question/summary can leave the machine,
+    redacted and shortened; nothing is sent until a human approves the exact text."""
+    if not cloud.enabled():
+        return {"status": "refused", "reason": "cloud is off. Answer locally as well as you can. "
+                "(The user can turn it on with: python -m vibeos --cloud on)"}
+    if not isinstance(question, str) or not question.strip():
+        return {"status": "refused", "reason": "question must be a non-empty string"}
+    if not cloud.has_key():
+        return {"status": "refused", "reason": f"no key: create {cloud.key_file()} "
+                "with the line NVIDIA_API_KEY=nvapi-..."}
+    text = f"Question: {question.strip()}"
+    if isinstance(summary, str) and summary.strip():
+        text += f"\n\nContext: {summary.strip()}"
+    text, removed = redact(text)
+    if len(text) > cloud.MAX_CHARS:
+        text = text[:cloud.MAX_CHARS - 15] + " [...truncated]"
+    m = cloud.model()
+    note = f" (removed: {', '.join(removed)})" if removed else ""
+    return _queue(Action("cloud_query", f"Send this text to cloud model {m}{note}",
+                         ["POST", cloud.URL, f"model={m}"], "medium", payload=text, model=m))
 
 
 # ---------- execution (only reached after a human says yes) ----------
-def _execute(a: Action) -> dict:
+def _execute(a: Action, sudo_prompt: bool = True) -> dict:
+    if a.kind == "cloud_query":
+        if not cloud.enabled():
+            return {"ok": False, "detail": "cloud was turned off before confirming; nothing sent"}
+        try:
+            return {"ok": True, "detail": cloud.ask(a.payload, a.model)}
+        except cloud.CloudError as e:
+            return {"ok": False, "detail": str(e)}
     if a.kind == "free_port":
         try:
             p = psutil.Process(a.pid)
@@ -127,6 +191,8 @@ def _execute(a: Action) -> dict:
             return {"ok": False, "detail": str(e)}
         return {"ok": True, "detail": f"pid {a.pid} stopped"}
     for argv, stdin in (a.steps or [(a.cmd, None)]):
+        if not sudo_prompt and argv[:1] == ["sudo"]:
+            argv = ["sudo", "-n"] + argv[1:]   # -n: fail at once if a password is needed (no hang)
         r = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=600)
         if r.returncode != 0:      # stop at the first failing step
             return {"ok": False, "detail": f"{' '.join(argv)} failed: {(r.stdout + r.stderr)[-400:]}"}
@@ -135,22 +201,32 @@ def _execute(a: Action) -> dict:
     return {"ok": True, "detail": "done" if a.steps else (r.stdout + r.stderr)[-500:]}
 
 
+def decide(a: Action, approved: bool, sudo_prompt: bool = True) -> dict:
+    """The one place an action runs: only if approved. Every decision is logged."""
+    res = _execute(a, sudo_prompt) if approved else {"ok": False, "detail": "user declined"}
+    extra = {"cloud_model": a.model, "payload": a.payload} if a.kind == "cloud_query" else None
+    audit.log(a.summary, a.cmd, approved, res, extra)
+    return res
+
+
 def run_pending(ask=input, out=print) -> list[dict]:
-    """Show each queued plan, run it only on an explicit 'y'. Logs every decision."""
+    """CLI gate: show each queued plan, run it only on an explicit 'y'."""
     results = []
     while PENDING:
-        a = PENDING.pop(0)
-        cmds = [" ".join(argv) + (" <<< (file content)" if stdin else "") for argv, stdin in (a.steps or [(a.cmd, None)])]
+        with _lock:
+            a = PENDING.pop(0)
+        d = describe(a)
         out(f"\n[CONFIRM] {a.summary}\n          risk: {a.risk}")
-        out("          commands:\n            " + "\n            ".join(cmds))
-        for argv, stdin in a.steps:
-            if stdin:
-                out(f"          file {argv[-1]}:\n" + "\n".join("            | " + l for l in stdin.splitlines()))
+        out("          commands:\n            " + "\n            ".join(d["commands"]))
+        if a.payload:
+            out("          text that will be sent (after redaction):\n"
+                + "\n".join("            | " + l for l in a.payload.splitlines()))
+        for path, text in d["files"].items():
+            out(f"          file {path}:\n" + "\n".join("            | " + l for l in text.splitlines()))
         if a.undo:
             out(f"          undo: {a.undo}")
         approved = ask("          run it? [y/N] ").strip().lower() == "y"
-        res = _execute(a) if approved else {"ok": False, "detail": "user declined"}
-        audit.log(a.summary, a.cmd, approved, res)
+        res = decide(a, approved)
         out(f"          -> {res}")
         results.append({"action": a.summary, **res})
     return results
@@ -158,7 +234,8 @@ def run_pending(ask=input, out=print) -> list[dict]:
 
 ACTION_TOOLS = {"propose_free_port": propose_free_port,
                 "propose_install_package": propose_install_package,
-                "propose_enable_zram": propose_enable_zram}
+                "propose_enable_zram": propose_enable_zram,
+                "escalate_to_cloud": escalate_to_cloud}
 
 ACTION_SCHEMAS = [
     {"type": "function", "function": {
@@ -177,4 +254,13 @@ ACTION_SCHEMAS = [
         "name": "propose_enable_zram",
         "description": "Propose enabling zram (compressed swap in RAM) so the machine runs out of memory less. Does NOT run it; the user must confirm.",
         "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "escalate_to_cloud",
+        "description": "Ask a bigger cloud model. Use ONLY for hard reasoning or planning you cannot do "
+                       "yourself. Write a short, self-contained summary. Never include secrets, keys, "
+                       "passwords, personal data or file contents. Does NOT send yet; the user must confirm.",
+        "parameters": {"type": "object",
+                       "properties": {"question": {"type": "string", "description": "the hard question"},
+                                      "summary": {"type": "string", "description": "short context, no secrets"}},
+                       "required": ["question"]}}},
 ]

@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>vibeOS</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { font: 15px/1.4 system-ui, sans-serif; max-width: 760px; margin: 2em auto; padding: 0 1em;
+         background: #111; color: #ddd; }
+  h1 { font-size: 1.3em; } h2 { font-size: 1em; color: #aaa; margin-top: 1.5em; }
+  #mem { font-family: monospace; color: #9c9; }
+  #log { border: 1px solid #333; padding: .5em; min-height: 6em; white-space: pre-wrap; }
+  .me { color: #8af; } .bot { color: #eee; } .sys { color: #888; font-size: .9em; }
+  form { display: flex; gap: .5em; margin-top: .5em; }
+  input { flex: 1; padding: .5em; background: #222; color: #eee; border: 1px solid #444; }
+  button { padding: .4em .9em; cursor: pointer; }
+  .card { border: 1px solid #a83; padding: .6em; margin: .5em 0; }
+  .card pre { background: #222; padding: .4em; overflow-x: auto; margin: .3em 0; }
+  .warn { color: #fb6; }
+</style>
+</head>
+<body>
+<h1>vibeOS</h1>
+<div id="mem">loading…</div>
+
+<h2>Chat</h2>
+<div id="log"></div>
+<form id="f"><input id="q" placeholder="e.g. How much RAM is free?" autocomplete="off"><button>Send</button></form>
+
+<h2>Waiting for your approval</h2>
+<div id="pending">nothing</div>
+
+<script>
+let TOKEN = "";
+const $ = id => document.getElementById(id);
+
+function say(cls, text) {
+  const d = document.createElement("div");
+  d.className = cls; d.textContent = text;          // textContent: never inject HTML
+  $("log").appendChild(d); $("log").scrollTop = 1e9;
+}
+
+async function post(path, body) {
+  const r = await fetch(path, {method: "POST",
+    headers: {"Content-Type": "application/json", "X-Vibeos-Token": TOKEN},
+    body: JSON.stringify(body || {})});
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.detail || r.status);
+  return j;
+}
+
+async function refreshMem() {
+  try {
+    const s = await (await fetch("/status")).json(), m = s.memory;
+    $("mem").textContent = `RAM free ${m.ram_available_mb} / ${m.ram_total_mb} MB · ` +
+      `swap used ${m.swap_used_mb} / ${m.swap_total_mb} MB · CPU ${s.system.cpu_percent}% · ` +
+      `pressure ${m.pressure.some ? m.pressure.some.avg10 : "?"}%`;
+  } catch (e) { $("mem").textContent = "daemon not reachable"; }
+}
+
+async function refreshPending() {
+  const list = await (await fetch("/pending")).json(), box = $("pending");
+  box.textContent = list.length ? "" : "nothing";
+  for (const a of list) {
+    const c = document.createElement("div"); c.className = "card";
+    const t = document.createElement("div");
+    t.textContent = `#${a.id} ${a.summary}  (risk: ${a.risk})`;
+    const pre = document.createElement("pre"); pre.textContent = a.commands.join("\n");
+    c.append(t, pre);
+    for (const [path, text] of Object.entries(a.files)) {
+      const f = document.createElement("pre"); f.textContent = `file ${path}:\n${text}`; c.append(f);
+    }
+    if (a.undo) { const u = document.createElement("div"); u.textContent = "undo: " + a.undo; c.append(u); }
+    if (a.payload) {
+      const f = document.createElement("pre");
+      f.textContent = "text that will be SENT to the cloud (after redaction):\n" + a.payload; c.append(f);
+    }
+    if (a.needs_sudo) {
+      const w = document.createElement("div"); w.className = "warn";
+      w.textContent = "Needs sudo: the daemon cannot type your password. It only works if sudo " +
+                      "needs no password right now; otherwise decline and use the CLI in a terminal.";
+      c.append(w);
+    }
+    for (const [label, path] of [["Approve", "confirm"], ["Decline", "decline"]]) {
+      const b = document.createElement("button"); b.textContent = label;
+      b.onclick = async () => {
+        try { const r = await post(`/${path}/${a.id}`); say("sys", `${label.toLowerCase()}d #${a.id}: ${r.detail}`); }
+        catch (e) { say("sys", "error: " + e.message); }
+        refreshPending();
+      };
+      c.append(b, " ");
+    }
+    box.appendChild(c);
+  }
+}
+
+$("f").onsubmit = async ev => {
+  ev.preventDefault();
+  const q = $("q").value.trim(); if (!q) return;
+  $("q").value = ""; say("me", "> " + q); say("sys", "(waiting for model, 20-60 s…)");
+  try {
+    const r = await post("/chat", {message: q});
+    r.log.forEach(l => say("sys", l));
+    say("bot", "vibeOS: " + r.reply);
+  } catch (e) { say("sys", "error: " + e.message); }
+  refreshPending();
+};
+
+(async () => {
+  TOKEN = (await (await fetch("/token")).json()).token;
+  refreshMem(); refreshPending();
+  setInterval(refreshMem, 3000); setInterval(refreshPending, 5000);
+})();
+</script>
+</body>
+</html>

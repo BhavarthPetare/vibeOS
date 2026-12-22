@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""vibe: talk to the vibeOS daemon (vibeosd) from a terminal.
+
+Usage:  scripts/vibe "free port 3000"
+        scripts/vibe            (asks "How much RAM is free?")
+Shows the reply; for each pending action shows the plan and asks y/N.
+Env: VIBEOS_PORT (default 8765). Token: ~/.config/vibeos/token (created by the daemon).
+"""
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+PORT = os.environ.get("VIBEOS_PORT", "8765")
+BASE = f"http://127.0.0.1:{PORT}"
+TOKEN_FILE = Path(os.environ.get("VIBEOS_CONFIG_DIR") or Path.home() / ".config/vibeos") / "token"
+
+
+def call(method, path, body=None, timeout=330):
+    req = urllib.request.Request(BASE + path, method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Content-Type": "application/json", "X-Vibeos-Token": TOKEN})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        sys.exit(f"[!] daemon said {e.code}: {e.read().decode()[:300]}")
+    except urllib.error.URLError as e:
+        sys.exit(f"[!] no daemon at {BASE} ({e.reason}).\n"
+                 "    Start it:  .venv/bin/python -m vibeos.daemon   (or: systemctl --user start vibeosd)")
+
+
+def confirm_loop(pending):
+    for a in pending:
+        print(f"\n[CONFIRM #{a['id']}] {a['summary']}\n  risk: {a['risk']}")
+        print("  commands:\n    " + "\n    ".join(a["commands"]))
+        for path, text in a["files"].items():
+            print(f"  file {path}:\n" + "\n".join("    | " + l for l in text.splitlines()))
+        if a["undo"]:
+            print(f"  undo: {a['undo']}")
+        if a.get("payload"):
+            print("  text that will be SENT to the cloud (after redaction):\n"
+                  + "\n".join("    | " + l for l in a["payload"].splitlines()))
+        if a["needs_sudo"]:
+            print("  NOTE: needs sudo. The daemon cannot type your password: it runs `sudo -n`, which\n"
+                  "        fails if a password is needed. If it fails, decline and run the CLI in a terminal:\n"
+                  "        .venv/bin/python -m vibeos \"<same request>\"   (sudo asks for the password there)")
+        ok = input("  run it? [y/N] ").strip().lower() == "y"
+        r = call("POST", f"/{'confirm' if ok else 'decline'}/{a['id']}")
+        detail = r["detail"] if a.get("payload") else r["detail"][-500:]   # show whole cloud answer
+        print(f"  -> ok={r['ok']}  {detail}")
+
+
+if __name__ == "__main__":
+    try:
+        TOKEN = TOKEN_FILE.read_text().strip()
+    except OSError:
+        sys.exit(f"[!] no token at {TOKEN_FILE}. Start the daemon once; it creates the token.")
+    question = " ".join(sys.argv[1:]) or "How much RAM is free?"
+    print(f"> {question}\n(waiting for model...)")
+    r = call("POST", "/chat", {"message": question})
+    for line in r["log"]:
+        print(line)
+    print("\nvibeOS:", r["reply"])
+    confirm_loop(r["pending"])

@@ -1,0 +1,8 @@
+# installed versions in .venv (2026-12-22)
+fastapi==0.168.1
+uvicorn==0.58.0
+httpx==0.29.0
+psutil==7.2.2
+pydantic==2.14.4
+starlette==1.10.0
+pytest==9.2.0

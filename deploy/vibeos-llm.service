@@ -1,0 +1,20 @@
+# vibeOS local model server (llama-server on 127.0.0.1:8080), as a systemd USER unit.
+# Install: scripts/install-user-units.sh   Start: systemctl --user start vibeos-llm
+[Unit]
+Description=vibeOS local model server (llama.cpp, port 8080)
+
+[Service]
+Type=simple
+WorkingDirectory=%h/vibeOS
+# The unit is its own cgroup, so start-llm.sh skips its extra scope; the cap is set here instead.
+Environment=VIBEOS_NO_SCOPE=1
+ExecStart=%h/vibeOS/scripts/start-llm.sh
+MemoryMax=6G
+MemorySwapMax=0
+Restart=on-failure
+RestartSec=10
+# first start may download/load the model (~130 s)
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

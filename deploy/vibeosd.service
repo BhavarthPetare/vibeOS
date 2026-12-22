@@ -1,0 +1,17 @@
+# vibeOS daemon (API + web page on http://127.0.0.1:8765), as a systemd USER unit.
+# Install: scripts/install-user-units.sh   Start: systemctl --user start vibeosd
+[Unit]
+Description=vibeOS daemon (vibeosd, 127.0.0.1:8765)
+Wants=vibeos-llm.service
+After=vibeos-llm.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/vibeOS
+Environment=VIBEOS_PORT=8765
+ExecStart=%h/vibeOS/.venv/bin/python -m vibeos.daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

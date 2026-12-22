@@ -13,10 +13,10 @@ def log_path() -> Path:
     return Path(base) / "actions.jsonl"
 
 
-def log(action: str, command: list, approved: bool, result: dict) -> None:
+def log(action: str, command: list, approved: bool, result: dict, extra: dict | None = None) -> None:
     p = log_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "action": action,
-           "command": command, "approved": approved, "result": result}
+           "command": command, "approved": approved, "result": result, **(extra or {})}
     with p.open("a") as f:           # append only, never rewrite
         f.write(json.dumps(rec) + "\n")
